@@ -22,7 +22,10 @@
 {:else if !sectionState || sectionState.status === 'loading'}
 	<p class="panel-note">Loading…</p>
 {:else if sectionState.status === 'error'}
-	<p class="panel-note error">Could not load this section</p>
+	<p class="panel-note error">
+		Could not load this section
+		<button class="retry-btn" onclick={() => loadWordSection(sectionId)}>Retry</button>
+	</p>
 {:else if !sectionState.result.found}
 	<p class="panel-note">Not in WordNet</p>
 {:else if groups.length === 0}
@@ -77,6 +80,23 @@
 
 	.panel-note.error {
 		color: var(--danger);
+	}
+
+	.retry-btn {
+		margin-left: 0.5rem;
+		padding: 0.125rem 0.625rem;
+		border: 1px solid var(--border-strong);
+		border-radius: 6px;
+		background: var(--bg-primary);
+		color: var(--text-primary);
+		font-size: 0.8rem;
+		font-style: normal;
+		cursor: pointer;
+	}
+
+	.retry-btn:hover {
+		border-color: var(--accent);
+		color: var(--accent);
 	}
 
 	.sense-group {

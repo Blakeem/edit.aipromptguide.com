@@ -77,6 +77,7 @@
 {:else if dictionaryState.status === 'error'}
 	<div class="error">
 		<p>Failed to fetch word data</p>
+		<button class="retry-btn" onclick={() => loadWordSection('dictionary')}>Retry</button>
 	</div>
 {:else if !entry}
 	<div class="not-found">
@@ -179,6 +180,21 @@
 
 	.error {
 		color: var(--danger);
+	}
+
+	.retry-btn {
+		padding: 0.25rem 0.75rem;
+		border: 1px solid var(--border-strong);
+		border-radius: 6px;
+		background: var(--bg-primary);
+		color: var(--text-primary);
+		font-size: 0.8rem;
+		cursor: pointer;
+	}
+
+	.retry-btn:hover {
+		border-color: var(--accent);
+		color: var(--accent);
 	}
 
 	.suggestion {

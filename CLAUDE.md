@@ -34,6 +34,7 @@ The prebuilt Open English WordNet 2026 SQLite database (github.com/x-englishword
 
 - `no-useless-assignment` is off in `eslint.config.js`. It fires on variables declared at function start with a default, which is this project's convention, and on Svelte reactive statements whose assignment is read on the next run.
 - Three inline suppressions exist, each with its reason above it. Two are in `TextEditor.svelte` for `svelte/infinite-reactive-loop`, which cannot see the `lastPlacedTabId` guard. One is in `DictionaryPanel.svelte` for `svelte/prefer-svelte-reactivity` over a local `Set` inside a pure function.
+- One `svelte-ignore` sits on the card resize handle in `WordSidebar.svelte`. ARIA treats a focusable `role="separator"` as a widget, but Svelte's a11y role table lists it as static.
 
 ### Known debt
 

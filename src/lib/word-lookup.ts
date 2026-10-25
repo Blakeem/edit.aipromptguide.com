@@ -4,7 +4,7 @@
 // started them.
 import { get } from 'svelte/store';
 
-import { editorWordRange, selectedWord, wordSectionStates } from './stores.js';
+import { editorWordRange, openWordSections, selectedWord, wordSectionStates } from './stores.js';
 import type { WordSectionId } from './word-sections.js';
 import type {
 	BroaderRung,
@@ -32,11 +32,26 @@ let latestRequestId = 0;
 
 export function selectWord(word: string): void {
 	// Reselecting the current word keeps the data already loaded for it.
-	if (word === get(selectedWord)) return;
+	if (word === get(selectedWord)) {
+		retryFailedSections();
+		return;
+	}
 
 	latestRequestId++;
 	wordSectionStates.set({});
 	selectedWord.set(word);
+}
+
+// Only shown panels refetch. A hidden panel loads when it is shown again.
+function retryFailedSections(): void {
+	// Input collection
+	const states = get(wordSectionStates);
+	const shownIds = get(openWordSections);
+
+	// Output construction
+	for (const sectionId of shownIds) {
+		if (states[sectionId]?.status === 'error') loadWordSection(sectionId);
+	}
 }
 
 // Bumping the request id is what makes clearing stick: an in-flight response would

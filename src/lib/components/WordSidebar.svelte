@@ -41,7 +41,9 @@
 	const KEYBOARD_RESIZE_STEP_PX = 24;
 
 	let stack: HTMLDivElement;
+	let stackHeight = 0;
 	let panelElements: Partial<Record<WordSectionId, HTMLElement>> = {};
+	let panelOffsetHeights: Partial<Record<WordSectionId, number>> = {};
 	let reorder: PanelReorder | null = null;
 	let reorderState: ReorderState | null = null;
 	let resize: PanelResize | null = null;
@@ -218,21 +220,35 @@
 		}
 	}
 
+	// Keys follow the ARIA window splitter pattern. Enter matches the double-click reset.
 	function handleResizeKeydown(event: KeyboardEvent, sectionId: WordSectionId) {
 		// Input collection
 		const panel = panelElements[sectionId];
-		const step =
-			event.key === 'ArrowUp'
-				? -KEYBOARD_RESIZE_STEP_PX
-				: event.key === 'ArrowDown'
-					? KEYBOARD_RESIZE_STEP_PX
-					: 0;
+		const maxHeight = stack.clientHeight;
+		let keyHeights: Record<string, number> = {};
+		let targetHeight: number | undefined;
 
-		if (step === 0 || !panel || reorder || resize) return;
+		if (!panel || reorder || resize) return;
+
+		if (event.key === 'Enter') {
+			event.preventDefault();
+			setWordSectionHeight(sectionId, null);
+			return;
+		}
+
+		// Processing
+		keyHeights = {
+			ArrowUp: panel.offsetHeight - KEYBOARD_RESIZE_STEP_PX,
+			ArrowDown: panel.offsetHeight + KEYBOARD_RESIZE_STEP_PX,
+			Home: MIN_PANEL_HEIGHT_PX,
+			End: maxHeight
+		};
+		targetHeight = keyHeights[event.key];
+		if (targetHeight === undefined) return;
 
 		// Output construction
 		event.preventDefault();
-		setWordSectionHeight(sectionId, clampHeight(panel.offsetHeight + step, stack.clientHeight));
+		setWordSectionHeight(sectionId, clampHeight(targetHeight, maxHeight));
 	}
 </script>
 
@@ -317,7 +333,17 @@
 		</div>
 	{/if}
 
-	<div class="stack" class:reordering={reorder !== null} bind:this={stack}>
+	<p id="resize-help" class="visually-hidden">
+		Use the arrow keys to resize. Home and End set the smallest and largest size. Enter fits the
+		content.
+	</p>
+
+	<div
+		class="stack"
+		class:reordering={reorder !== null}
+		bind:this={stack}
+		bind:clientHeight={stackHeight}
+	>
 		{#each $openWordSections as sectionId, index (sectionId)}
 			{@const count = panelCount(sectionId, $wordSectionStates)}
 			{@const height = panelHeight(sectionId, $wordSectionHeights, resize)}
@@ -329,6 +355,7 @@
 				style:height
 				style:transform={reorderTransform(index, reorderState)}
 				bind:this={panelElements[sectionId]}
+				bind:offsetHeight={panelOffsetHeights[sectionId]}
 			>
 				<div class="panel-header">
 					<button
@@ -383,8 +410,21 @@
 					{/if}
 				</div>
 
-				<button
+				<!-- ARIA treats a focusable separator as a widget, but Svelte's role table lists it as static. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+				<div
 					class="resize-handle"
+					role="separator"
+					tabindex="0"
+					aria-orientation="horizontal"
+					aria-label="Resize {SECTION_TITLES[sectionId]}"
+					aria-describedby="resize-help"
+					aria-valuemin={MIN_PANEL_HEIGHT_PX}
+					aria-valuemax={Math.max(stackHeight, MIN_PANEL_HEIGHT_PX)}
+					aria-valuenow={panelOffsetHeights[sectionId] ?? MIN_PANEL_HEIGHT_PX}
+					aria-valuetext={height === null
+						? 'Fits the content'
+						: `${panelOffsetHeights[sectionId] ?? MIN_PANEL_HEIGHT_PX} pixels`}
 					onpointerdown={(event) => handleResizePointerDown(event, sectionId)}
 					onpointermove={handleResizePointerMove}
 					onpointerup={handleResizePointerEnd}
@@ -393,8 +433,7 @@
 					ondblclick={() => setWordSectionHeight(sectionId, null)}
 					onkeydown={(event) => handleResizeKeydown(event, sectionId)}
 					title="Drag to resize. Double-click to fit the content."
-					aria-label="Resize {SECTION_TITLES[sectionId]}"
-				></button>
+				></div>
 			</section>
 		{/each}
 	</div>
@@ -559,6 +598,7 @@
 		flex: none;
 		flex-direction: column;
 		position: relative;
+		box-sizing: border-box;
 		min-height: 96px;
 		background: var(--bg-primary);
 		border: 1px solid var(--border-strong);
@@ -667,11 +707,18 @@
 		scrollbar-color: var(--border) transparent;
 	}
 
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+
 	.resize-handle {
 		flex: none;
 		height: 10px;
-		padding: 0;
-		border: none;
 		border-top: 1px solid var(--border);
 		background: var(--bg-secondary);
 		cursor: ns-resize;

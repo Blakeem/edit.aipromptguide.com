@@ -3,8 +3,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 
 // Regression tests for the /api/word contract: a non-ok response must not read as "word
-// not found", clearing the selection must invalidate any request still in flight, and a
-// panel must fetch only once per selected word.
+// not found", reselecting the word must retry a failed panel, clearing the selection must
+// invalidate any request still in flight, and a panel must fetch only once per selected word.
 
 describe('loadWordSection error handling', () => {
 	beforeEach(() => {
@@ -35,6 +35,34 @@ describe('loadWordSection error handling', () => {
 		await loadWordSection('dictionary');
 
 		expect(get(wordSectionStates).dictionary).toEqual({ status: 'error' });
+	});
+
+	it('retries only the failed shown sections when the same word is selected again', async () => {
+		let dictionaryFails = true;
+		const fetchMock = vi.fn(async (url: string) => {
+			const failing = url.startsWith('/api/word?') && dictionaryFails;
+			return {
+				ok: !failing,
+				status: failing ? 500 : 200,
+				json: async () => ({ found: true, word: 'cat', senses: [] })
+			};
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const { selectWord, loadWordSection } = await import('./word-lookup');
+		const { openWordSections, wordSectionStates } = await import('./stores');
+
+		openWordSections.set(['dictionary', 'synonyms']);
+		selectWord('cat');
+		await loadWordSection('dictionary');
+		await loadWordSection('synonyms');
+		dictionaryFails = false;
+
+		selectWord('cat');
+		await vi.waitFor(() => expect(get(wordSectionStates).dictionary?.status).toBe('ready'));
+
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(fetchMock).toHaveBeenLastCalledWith('/api/word?word=cat');
 	});
 });
 

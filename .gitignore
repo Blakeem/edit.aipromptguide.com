@@ -31,6 +31,9 @@ deploy.tar.gz
 /docs/
 /.serena/
 .claude/settings.local.json
+.claude/worktrees/
+/.playwright-mcp/
+/aipg/
 
 # SQLite databases
 *.db
@@ -74,4 +77,3 @@ lerna-debug.log*
 
 # Documentation folder (large files)
 /Documentation/
-aipg/
