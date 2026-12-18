@@ -401,6 +401,18 @@
 		}
 	}
 
+	// A middle click closes the tab, as it does on a browser tab. A middle click in the
+	// rename input belongs to the input.
+	function handleTabAuxClick(event: MouseEvent, tab: Tab) {
+		if (event.button !== 1 || editingTabId === tab.id || $tabs.length < 2) return;
+		handleTabClose(event, tab.id);
+	}
+
+	// The default action of a middle press starts autoscroll in a strip that overflows.
+	function blockMiddlePressAutoscroll(event: MouseEvent) {
+		if (event.button === 1) event.preventDefault();
+	}
+
 	function handleTabClose(event: Event, tabId: string) {
 		event.stopPropagation();
 		const tab = $tabs.find((t) => t.id === tabId);
@@ -422,8 +434,9 @@
 		confirmCloseTabId = null;
 	}
 
-	// The closed tab's element may hold focus and is gone. The editor takes focus when the
-	// showing tab changes, so only the close of another tab moves focus to a neighbor.
+	// A close can remove the element that held focus, which drops focus to the page. Focus
+	// then moves to a neighboring tab. The editor takes focus itself when the showing tab
+	// changes, and a middle click leaves focus where it was.
 	async function closeAndRefocus(tabId: string) {
 		// Input collection
 		const closedIndex = $tabs.findIndex((tab) => tab.id === tabId);
@@ -436,6 +449,7 @@
 
 		// Output construction
 		await tick();
+		if (document.activeElement !== document.body) return;
 		neighbor = $tabs[Math.min(closedIndex, $tabs.length - 1)];
 		tabElementOf(neighbor?.id ?? null)?.focus();
 	}
@@ -488,6 +502,8 @@
 					data-tab-id={tab.id}
 					style:transform={reorderTransform(index, dragState)}
 					onclick={() => ($activeTabId = tab.id)}
+					onauxclick={(event) => handleTabAuxClick(event, tab)}
+					onmousedown={blockMiddlePressAutoscroll}
 					ondblclick={(event) => handleTabDoubleClick(event, tab)}
 					onkeydown={(event) => handleTabKeydown(event, tab, index)}
 					onpointerdown={(event) => handleTabPointerDown(event, tab)}
@@ -615,10 +631,15 @@
 		display: flex;
 		align-items: center;
 		gap: 0.5rem;
-		padding: 0.5rem 1rem;
+		/* A fixed height keeps every tab the same size, the one holding the rename input
+		   included, so the strip has nothing to scroll vertically. */
+		box-sizing: border-box;
+		height: 36px;
+		padding: 0 1rem;
 		background: var(--bg-primary);
 		border: 1px solid var(--border);
-		border-bottom: none;
+		/* Transparent, not absent, so the content does not shift when a tab becomes active. */
+		border-bottom-color: transparent;
 		border-radius: 8px 8px 0 0;
 		cursor: pointer;
 		white-space: nowrap;
@@ -654,8 +675,7 @@
 	.tab.active {
 		background: var(--bg-primary);
 		border-color: var(--accent);
-		border-bottom: 1px solid var(--bg-primary);
-		margin-bottom: -1px;
+		border-bottom-color: var(--bg-primary);
 		z-index: 1;
 	}
 
