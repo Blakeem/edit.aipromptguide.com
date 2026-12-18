@@ -4,6 +4,7 @@
 	import type { Tab } from '../stores.js';
 	import { reorderTransform, startReorderDrag } from '../reorder-drag.js';
 	import type { ReorderDrag, ReorderState } from '../reorder-drag.js';
+	import ModalDialog from './ModalDialog.svelte';
 
 	interface TabDrag {
 		tabId: string;
@@ -23,6 +24,9 @@
 
 	const LONG_PRESS_MS = 350;
 	const PRESS_MOVE_TOLERANCE_PX = 6;
+	const TOOLTIP_DELAY_MS = 500;
+	const TOOLTIP_GAP_PX = 6;
+	const TOOLTIP_VIEWPORT_MARGIN_PX = 8;
 
 	let editingTabId: string | null = null;
 	let editingName = '';
@@ -30,6 +34,7 @@
 
 	// Tab strip overflow scrolling
 	let tabsContainer: HTMLDivElement;
+	let newTabButton: HTMLButtonElement;
 	let canScrollLeft = false;
 	let canScrollRight = false;
 	let resizeObserver: ResizeObserver | null = null;
@@ -39,8 +44,27 @@
 	let drag: TabDrag | null = null;
 	let dragState: ReorderState | null = null;
 
+	// Tab name tooltip. Armed means the hover delay has passed, so every tab the pointer
+	// enters shows its name at once until the pointer leaves the bar.
+	let hoveredTabId: string | null = null;
+	let tooltipArmed = false;
+	let tooltipTimer: ReturnType<typeof setTimeout> | null = null;
+	let tooltipElement: HTMLDivElement | null = null;
+	let tooltipLeft = 0;
+	let tooltipTop = 0;
+
 	// Overflow exists when the strip can scroll in either direction
 	$: hasOverflow = canScrollLeft || canScrollRight;
+
+	$: tooltipTab =
+		tooltipArmed && !drag && hoveredTabId !== editingTabId
+			? ($tabs.find((tab) => tab.id === hoveredTabId) ?? null)
+			: null;
+
+	const tabElementOf = (tabId: string | null) =>
+		Array.from(tabsContainer?.querySelectorAll<HTMLElement>('[data-tab-id]') ?? []).find(
+			(element) => element.dataset.tabId === tabId
+		);
 
 	function updateScrollButtons() {
 		if (!tabsContainer) return;
@@ -58,20 +82,50 @@
 		});
 	}
 
-	function handleNewTab() {
-		createNewTab();
-		// Reveal the freshly created tab at the end of the strip
-		tick().then(() => {
-			if (tabsContainer) {
-				tabsContainer.scrollTo({ left: tabsContainer.scrollWidth, behavior: 'smooth' });
-			}
-			updateScrollButtons();
-		});
+	// Scrolls the strip the shortest distance that brings the active tab fully into it.
+	function revealActiveTab() {
+		// Input collection
+		const tabElement = tabElementOf($activeTabId);
+		let stripLeft = 0;
+		let stripRight = 0;
+		let tabLeft = 0;
+		let revealRight = 0;
+		let scrollDelta = 0;
+
+		// Edge case: a drag positions the held tab itself and measures the others in place
+		if (!tabElement || drag) return;
+
+		// Processing: the new-tab button follows the last tab, so the last tab brings it along
+		({ left: stripLeft, right: stripRight } = tabsContainer.getBoundingClientRect());
+		({ left: tabLeft, right: revealRight } = tabElement.getBoundingClientRect());
+		if (tabElement.nextElementSibling === null) {
+			revealRight = newTabButton.getBoundingClientRect().right;
+		}
+
+		if (tabLeft < stripLeft) {
+			scrollDelta = tabLeft - stripLeft;
+		} else if (revealRight > stripRight) {
+			// Capped so a tab wider than the strip keeps its left edge showing
+			scrollDelta = Math.min(revealRight - stripRight, tabLeft - stripLeft);
+		}
+
+		// Output construction
+		if (scrollDelta !== 0) tabsContainer.scrollLeft += scrollDelta;
 	}
 
-	// Recompute overflow state whenever the tab set changes (after the DOM updates)
-	$: if ($tabs) {
-		tick().then(updateScrollButtons);
+	// The scroll buttons take width from the strip when they appear, so they are settled
+	// before the active tab is measured against the strip.
+	async function syncStrip() {
+		updateScrollButtons();
+		await tick();
+		revealActiveTab();
+	}
+
+	// Typing replaces $tabs on every keystroke, so the strip is keyed on what changes its layout.
+	$: stripLayoutKey = $tabs.map((tab) => `${tab.id}\n${tab.name}`).join('\n');
+
+	$: if (stripLayoutKey && $activeTabId) {
+		tick().then(syncStrip);
 	}
 
 	// A tab opened, closed, or moved mid-drag invalidates the measured slots. A closed tab also
@@ -85,8 +139,7 @@
 	}
 
 	onMount(() => {
-		updateScrollButtons();
-		resizeObserver = new ResizeObserver(() => updateScrollButtons());
+		resizeObserver = new ResizeObserver(syncStrip);
 		resizeObserver.observe(tabsContainer);
 		// Svelte registers ontouchmove as passive, and only a non-passive listener can stop
 		// a touch drag from panning the strip.
@@ -97,6 +150,7 @@
 			tabsContainer.removeEventListener('touchmove', blockTouchPanWhileDragging);
 			cancelPress();
 			endDrag(false);
+			disarmTooltip();
 		};
 	});
 
@@ -162,6 +216,8 @@
 			tabOrder: tabOrderOf($tabs)
 		};
 		$activeTabId = currentPress.tabId;
+		// The drop would otherwise show the name of whichever tab ends up under the pointer.
+		disarmTooltip();
 	}
 
 	function handleTabPointerMove(event: PointerEvent) {
@@ -193,12 +249,71 @@
 		drag = null;
 		dragState = null;
 		if (targetIndex !== null) moveTab(finishedDrag.tabId, targetIndex);
+		// The reveal skipped while the drag ran, and a drag that moves nothing changes no store.
+		tick().then(syncStrip);
 	}
 
 	// A mouse released outside the tab sends it no pointerup, so the long press would later
 	// start a drag with no button held. Touch keeps an implicit capture and never leaves early.
-	function handleTabPointerLeave(event: PointerEvent) {
+	function handleTabPointerLeave(event: PointerEvent, tabId: string) {
 		if (press && event.pointerId === press.pointerId) cancelPress();
+		if (hoveredTabId === tabId) hoveredTabId = null;
+	}
+
+	// Touch has no hover, and its pointerenter arrives with the tap.
+	function handleTabPointerEnter(event: PointerEvent, tabId: string) {
+		if (event.pointerType === 'touch') return;
+
+		hoveredTabId = tabId;
+		if (tooltipArmed) placeTooltip();
+		else if (tooltipTimer === null) tooltipTimer = setTimeout(armTooltip, TOOLTIP_DELAY_MS);
+	}
+
+	function armTooltip() {
+		tooltipTimer = null;
+		tooltipArmed = true;
+		placeTooltip();
+	}
+
+	function disarmTooltip() {
+		if (tooltipTimer !== null) clearTimeout(tooltipTimer);
+		tooltipTimer = null;
+		tooltipArmed = false;
+	}
+
+	// A press hides the name of the tab under the pointer and leaves the tooltip armed, so
+	// the next tab the pointer enters still shows its name at once.
+	function hideTooltip() {
+		hoveredTabId = null;
+	}
+
+	// The tooltip is fixed to the viewport because the strip clips anything it contains.
+	async function placeTooltip() {
+		// Input collection
+		const tabElement = tabElementOf(hoveredTabId);
+		let tabLeft = 0;
+		let tabBottom = 0;
+		let maxLeft = 0;
+
+		if (!tabElement) return;
+
+		// Processing
+		({ left: tabLeft, bottom: tabBottom } = tabElement.getBoundingClientRect());
+		tooltipTop = tabBottom + TOOLTIP_GAP_PX;
+		tooltipLeft = tabLeft;
+
+		// The tooltip's width is only known once it has rendered the hovered tab's name.
+		await tick();
+		if (!tooltipElement) return;
+
+		// Output construction
+		maxLeft = window.innerWidth - tooltipElement.offsetWidth - TOOLTIP_VIEWPORT_MARGIN_PX;
+		tooltipLeft = Math.max(TOOLTIP_VIEWPORT_MARGIN_PX, Math.min(tabLeft, maxLeft));
+	}
+
+	function handleStripScroll() {
+		updateScrollButtons();
+		if (tooltipTab) placeTooltip();
 	}
 
 	function handleTabPointerEnd(event: PointerEvent) {
@@ -210,11 +325,6 @@
 	// the drag captures the tab itself.
 	function handleTabLostCapture(event: PointerEvent) {
 		if (event.target === event.currentTarget) handleTabPointerEnd(event);
-	}
-
-	// The native tooltip carries the full name only when CSS cut it off with an ellipsis.
-	function showFullNameIfTruncated(element: HTMLElement, name: string) {
-		element.title = element.scrollWidth > element.clientWidth ? name : '';
 	}
 
 	function startEditing(tab: Tab) {
@@ -230,12 +340,64 @@
 		editingName = '';
 	}
 
-	function handleKeydown(event: KeyboardEvent) {
+	function focusAndSelect(input: HTMLInputElement) {
+		input.focus();
+		input.select();
+	}
+
+	async function handleRenameKeydown(event: KeyboardEvent, tabId: string) {
+		if (event.key !== 'Enter' && event.key !== 'Escape') return;
+
 		if (event.key === 'Enter') {
 			finishEditing();
-		} else if (event.key === 'Escape') {
+		} else {
 			editingTabId = null;
 			editingName = '';
+		}
+
+		// The input held focus and is gone, so focus returns to its tab instead of the page.
+		await tick();
+		tabElementOf(tabId)?.focus();
+	}
+
+	// A double click in the rename input selects a word, and one on the close button is two
+	// presses of that button.
+	function handleTabDoubleClick(event: MouseEvent, tab: Tab) {
+		const onCloseButton = (event.target as HTMLElement).closest('.close-btn') !== null;
+
+		if (editingTabId === tab.id || onCloseButton) return;
+		startEditing(tab);
+	}
+
+	// Follows the ARIA tabs pattern with manual activation. The arrow keys only move focus,
+	// because showing a tab hands focus to the editor.
+	function handleTabKeydown(event: KeyboardEvent, tab: Tab, index: number) {
+		// Input collection
+		const tabCount = $tabs.length;
+		const focusIndexes: Record<string, number> = {
+			ArrowLeft: (index - 1 + tabCount) % tabCount,
+			ArrowRight: (index + 1) % tabCount,
+			Home: 0,
+			End: tabCount - 1
+		};
+		const focusIndex = focusIndexes[event.key];
+
+		// Edge cases: keys pressed in the rename input or on the close button are theirs
+		if (event.target !== event.currentTarget || drag) return;
+
+		// Processing / output construction
+		if (focusIndex !== undefined) {
+			event.preventDefault();
+			tabElementOf($tabs[focusIndex].id)?.focus();
+		} else if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			$activeTabId = tab.id;
+		} else if (event.key === 'F2') {
+			event.preventDefault();
+			startEditing(tab);
+		} else if (event.key === 'Delete' && tabCount > 1) {
+			event.preventDefault();
+			handleTabClose(event, tab.id);
 		}
 	}
 
@@ -245,13 +407,13 @@
 		if (tab && tab.content.trim().length > 0) {
 			confirmCloseTabId = tabId;
 		} else {
-			closeTab(tabId);
+			closeAndRefocus(tabId);
 		}
 	}
 
 	function confirmClose() {
 		if (confirmCloseTabId) {
-			closeTab(confirmCloseTabId);
+			closeAndRefocus(confirmCloseTabId);
 			confirmCloseTabId = null;
 		}
 	}
@@ -259,9 +421,31 @@
 	function cancelClose() {
 		confirmCloseTabId = null;
 	}
+
+	// The closed tab's element may hold focus and is gone. The editor takes focus when the
+	// showing tab changes, so only the close of another tab moves focus to a neighbor.
+	async function closeAndRefocus(tabId: string) {
+		// Input collection
+		const closedIndex = $tabs.findIndex((tab) => tab.id === tabId);
+		const wasShowing = $activeTabId === tabId;
+		let neighbor: Tab | undefined;
+
+		// Processing
+		closeTab(tabId);
+		if (wasShowing) return;
+
+		// Output construction
+		await tick();
+		neighbor = $tabs[Math.min(closedIndex, $tabs.length - 1)];
+		tabElementOf(neighbor?.id ?? null)?.focus();
+	}
 </script>
 
-<div class="tab-bar">
+<!-- A window that loses focus with the pointer over the bar sends the bar no pointerleave. -->
+<svelte:window onblur={disarmTooltip} />
+
+<!-- The handlers only drive the hover tooltip, so the bar itself stays out of the a11y tree. -->
+<div class="tab-bar" role="presentation" onpointerleave={disarmTooltip} onpointerdown={hideTooltip}>
 	{#if hasOverflow}
 		<button
 			class="scroll-arrow"
@@ -288,54 +472,67 @@
 		class="tabs-container"
 		class:dragging={drag !== null}
 		bind:this={tabsContainer}
-		onscroll={updateScrollButtons}
+		onscroll={handleStripScroll}
 	>
-		{#each $tabs as tab, index (tab.id)}
-			<div
-				class="tab"
-				class:active={$activeTabId === tab.id}
-				class:dragging={drag?.tabId === tab.id}
-				data-tab-id={tab.id}
-				style:transform={reorderTransform(index, dragState)}
-				onclick={() => ($activeTabId = tab.id)}
-				onpointerdown={(event) => handleTabPointerDown(event, tab)}
-				onpointermove={handleTabPointerMove}
-				onpointerup={handleTabPointerEnd}
-				onpointercancel={handleTabPointerEnd}
-				onpointerleave={handleTabPointerLeave}
-				onlostpointercapture={handleTabLostCapture}
-				oncontextmenu={(event) => {
-					if (press || drag) event.preventDefault();
-				}}
-			>
-				{#if editingTabId === tab.id}
-					<input
-						type="text"
-						bind:value={editingName}
-						onkeydown={handleKeydown}
-						onblur={finishEditing}
-						class="tab-name-input"
-						autofocus
-					/>
-				{:else}
-					<span
-						class="tab-name"
-						ondblclick={() => startEditing(tab)}
-						onmouseenter={(event) => showFullNameIfTruncated(event.currentTarget, tab.name)}
-					>
-						{tab.name}
-					</span>
-				{/if}
+		<!-- display: contents keeps each tab a flex item of the strip. The new-tab button
+		     sits outside this element because a tablist may only own tabs. -->
+		<div class="tab-list" role="tablist" aria-label="Documents">
+			{#each $tabs as tab, index (tab.id)}
+				<div
+					class="tab"
+					class:active={$activeTabId === tab.id}
+					class:dragging={drag?.tabId === tab.id}
+					role="tab"
+					aria-selected={$activeTabId === tab.id}
+					tabindex={$activeTabId === tab.id ? 0 : -1}
+					data-tab-id={tab.id}
+					style:transform={reorderTransform(index, dragState)}
+					onclick={() => ($activeTabId = tab.id)}
+					ondblclick={(event) => handleTabDoubleClick(event, tab)}
+					onkeydown={(event) => handleTabKeydown(event, tab, index)}
+					onpointerdown={(event) => handleTabPointerDown(event, tab)}
+					onpointermove={handleTabPointerMove}
+					onpointerup={handleTabPointerEnd}
+					onpointercancel={handleTabPointerEnd}
+					onpointerenter={(event) => handleTabPointerEnter(event, tab.id)}
+					onpointerleave={(event) => handleTabPointerLeave(event, tab.id)}
+					onlostpointercapture={handleTabLostCapture}
+					oncontextmenu={(event) => {
+						if (press || drag) event.preventDefault();
+					}}
+				>
+					{#if editingTabId === tab.id}
+						<input
+							type="text"
+							bind:value={editingName}
+							onkeydown={(event) => handleRenameKeydown(event, tab.id)}
+							onblur={finishEditing}
+							class="tab-name-input"
+							aria-label="Document name"
+							use:focusAndSelect
+						/>
+					{:else}
+						<span class="tab-name">{tab.name}</span>
+					{/if}
 
-				{#if $tabs.length > 1}
-					<button class="close-btn" onclick={(e) => handleTabClose(e, tab.id)} title="Close tab">
-						×
-					</button>
-				{/if}
-			</div>
-		{/each}
+					{#if $tabs.length > 1}
+						<!-- Delete on the tab is the keyboard path, so the button stays out of the tab order. -->
+						<button
+							class="close-btn"
+							tabindex="-1"
+							onclick={(e) => handleTabClose(e, tab.id)}
+							title="Close tab"
+						>
+							×
+						</button>
+					{/if}
+				</div>
+			{/each}
+		</div>
 
-		<button class="new-tab-btn" onclick={handleNewTab} title="New tab"> + </button>
+		<button class="new-tab-btn" bind:this={newTabButton} onclick={createNewTab} title="New tab">
+			+
+		</button>
 	</div>
 	{#if hasOverflow}
 		<button
@@ -361,27 +558,38 @@
 	{/if}
 </div>
 
-{#if confirmCloseTabId}
-	<div class="modal-overlay" onclick={cancelClose}>
-		<div class="modal" onclick={(e) => e.stopPropagation()}>
-			<div class="modal-header">Close Document?</div>
-			<div class="modal-body">This document has content. Are you sure you want to close it?</div>
-			<div class="modal-actions">
-				<button class="btn btn-cancel" onclick={cancelClose}>Cancel</button>
-				<button class="btn btn-confirm" onclick={confirmClose}>Close</button>
-			</div>
-		</div>
+{#if tooltipTab}
+	<!-- Hidden from assistive tech because the tab already holds its full name as text. -->
+	<div
+		class="tab-tooltip"
+		aria-hidden="true"
+		bind:this={tooltipElement}
+		style:left="{tooltipLeft}px"
+		style:top="{tooltipTop}px"
+	>
+		{tooltipTab.name}
 	</div>
+{/if}
+
+{#if confirmCloseTabId}
+	<ModalDialog
+		title="Close Document?"
+		message="This document has content. Are you sure you want to close it?"
+		actions={[
+			{ label: 'Cancel', run: cancelClose },
+			{ label: 'Close', isDanger: true, run: confirmClose }
+		]}
+		onDismiss={cancelClose}
+	/>
 {/if}
 
 <style>
 	.tab-bar {
 		display: flex;
 		align-items: center;
-		background: var(--bg-secondary);
-		border-bottom: 1px solid var(--border);
-		padding: 0 1rem;
-		min-height: 48px;
+		align-self: stretch;
+		flex: 1;
+		min-width: 0;
 		gap: 0.5rem;
 	}
 
@@ -397,6 +605,10 @@
 
 	.tabs-container::-webkit-scrollbar {
 		display: none;
+	}
+
+	.tab-list {
+		display: contents;
 	}
 
 	.tab {
@@ -432,6 +644,11 @@
 
 	.tab:hover {
 		background: var(--bg-hover);
+	}
+
+	.tab:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: -2px;
 	}
 
 	.tab.active {
@@ -497,6 +714,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
+		flex-shrink: 0;
 		width: 32px;
 		height: 32px;
 		border: 1px solid var(--border);
@@ -542,76 +760,22 @@
 		cursor: default;
 	}
 
-	.modal-overlay {
+	/* max-content keeps the width independent of the left offset, so the measured width
+	   stays valid after the tooltip is clamped to the viewport. */
+	.tab-tooltip {
 		position: fixed;
-		top: 0;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		background: rgba(0, 0, 0, 0.5);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		z-index: 1000;
-	}
-
-	.modal {
+		z-index: 900;
+		width: max-content;
+		max-width: min(32rem, calc(100vw - 16px));
+		padding: 0.375rem 0.625rem;
 		background: var(--bg-primary);
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		padding: 1.5rem;
-		min-width: 300px;
-		max-width: 400px;
-		box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
-	}
-
-	.modal-header {
-		font-size: 1.1rem;
-		font-weight: 600;
-		color: var(--text-primary);
-		margin-bottom: 0.75rem;
-	}
-
-	.modal-body {
-		color: var(--text-secondary);
-		font-size: 0.9rem;
-		margin-bottom: 1.25rem;
-		line-height: 1.5;
-	}
-
-	.modal-actions {
-		display: flex;
-		justify-content: flex-end;
-		gap: 0.75rem;
-	}
-
-	.btn {
-		padding: 0.5rem 1rem;
+		border: 1px solid var(--border-strong);
 		border-radius: 6px;
-		font-size: 0.875rem;
-		cursor: pointer;
-		transition: all 0.2s ease;
-	}
-
-	.btn-cancel {
-		background: var(--bg-secondary);
-		border: 1px solid var(--border);
+		box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
 		color: var(--text-primary);
-	}
-
-	.btn-cancel:hover {
-		background: var(--bg-hover);
-	}
-
-	.btn-confirm {
-		background: var(--danger);
-		border: 1px solid var(--danger);
-		color: white;
-	}
-
-	.btn-confirm:hover {
-		background: var(--danger-bg);
-		border-color: var(--danger);
-		color: var(--danger);
+		font-size: 0.8125rem;
+		line-height: 1.4;
+		overflow-wrap: anywhere;
+		pointer-events: none;
 	}
 </style>

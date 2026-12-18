@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { saveIssue } from '../stores.js';
 
 	let lastSaved: Date | null = null;
 	let showSaving = false;
@@ -67,24 +68,27 @@
 				});
 		}
 	}
-
-	// Expose function to trigger save indicator from outside
-	export function triggerSave() {
-		lastSaved = new Date();
-		showSaving = true;
-
-		// Dispatch custom event
-		window.dispatchEvent(new CustomEvent('autosave'));
-
-		setTimeout(() => {
-			showSaving = false;
-		}, 1500);
-
-		updateDisplayTime();
-	}
 </script>
 
-{#if showSaving || lastSaved}
+{#if $saveIssue === 'write-failed'}
+	<div class="autosave-status">
+		<div class="save-indicator failed" role="alert">
+			<svg
+				width="12"
+				height="12"
+				viewBox="0 0 24 24"
+				fill="none"
+				stroke="currentColor"
+				stroke-width="2"
+			>
+				<circle cx="12" cy="12" r="10" />
+				<line x1="12" y1="7" x2="12" y2="13" />
+				<line x1="12" y1="17" x2="12" y2="17.01" />
+			</svg>
+			<span class="save-text">Not saved. Browser storage is full or unavailable.</span>
+		</div>
+	</div>
+{:else if showSaving || lastSaved}
 	<div class="autosave-status" class:saving={showSaving}>
 		{#if showSaving}
 			<div class="save-indicator">
@@ -147,6 +151,12 @@
 		color: var(--success);
 		border-color: var(--success);
 		background: var(--success-bg);
+	}
+
+	.save-indicator.failed {
+		color: var(--danger);
+		border-color: var(--danger);
+		background: var(--danger-bg);
 	}
 
 	.autosave-status.saving .save-indicator {

@@ -1,66 +1,64 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
-	import { expandWordPanel, isDarkMode, saveState, wordPanelOpen } from '../lib/stores.js';
+	import { onMount } from 'svelte';
+	import {
+		checkOtherWindowSave,
+		expandWordPanel,
+		isDarkMode,
+		overwriteOtherWindowSave,
+		saveIssue,
+		saveState,
+		wordPanelOpen
+	} from '../lib/stores.js';
 	import TabBar from '../lib/components/TabBar.svelte';
 	import ThemeToggle from '../lib/components/ThemeToggle.svelte';
 	import TextEditor from '../lib/components/TextEditor.svelte';
 	import WordSidebar from '../lib/components/WordSidebar.svelte';
 	import AutoSaveStatus from '../lib/components/AutoSaveStatus.svelte';
+	import ModalDialog from '../lib/components/ModalDialog.svelte';
+	import type { DialogAction } from '../lib/components/ModalDialog.svelte';
 
-	// Auto-save interval
-	let autoSaveInterval: NodeJS.Timeout;
+	// The stores load once per page, so a reload is how this window takes the stored state.
+	// The reload writes nothing, because saveState never writes over another window's save.
+	const conflictActions: DialogAction[] = [
+		{ label: 'Keep the saved version', run: () => window.location.reload() },
+		{ label: "Keep this window's version", run: overwriteOtherWindowSave }
+	];
 
+	// Changes save themselves after a pause. The exit signals flush what is still pending,
+	// plus the caret and scroll, when the page may be about to go away. The return signals
+	// take a save another window made while this window was away.
 	onMount(() => {
-		// Save on page unload and visibility changes
-		const handleBeforeUnload = () => {
-			saveState();
+		const takeOtherWindowSave = () => {
+			if (checkOtherWindowSave()) window.location.reload();
 		};
-
 		const handleVisibilityChange = () => {
-			if (document.visibilityState === 'hidden') {
-				saveState();
-			}
+			if (document.visibilityState === 'hidden') saveState();
+			else takeOtherWindowSave();
 		};
 
-		const handleBlur = () => {
-			saveState();
-		};
-
-		// Auto-save every 10 seconds (lighter than before)
-		autoSaveInterval = setInterval(() => {
-			saveState();
-		}, 10000);
-
-		window.addEventListener('beforeunload', handleBeforeUnload);
+		window.addEventListener('pagehide', saveState);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
-		window.addEventListener('blur', handleBlur);
+		window.addEventListener('blur', saveState);
+		window.addEventListener('focus', takeOtherWindowSave);
 
 		return () => {
-			window.removeEventListener('beforeunload', handleBeforeUnload);
+			window.removeEventListener('pagehide', saveState);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
-			window.removeEventListener('blur', handleBlur);
+			window.removeEventListener('blur', saveState);
+			window.removeEventListener('focus', takeOtherWindowSave);
 		};
-	});
-
-	onDestroy(() => {
-		if (autoSaveInterval) {
-			clearInterval(autoSaveInterval);
-		}
 	});
 </script>
 
+<svelte:head>
+	<title>AI Prompt Guide Editor</title>
+</svelte:head>
+
 <div class="app" class:dark={$isDarkMode}>
-	<header class="app-header">
-		<div class="header-left">
-			<h1>AI Prompt Guide Editor</h1>
-		</div>
-
-		<div class="header-right">
-			<ThemeToggle />
-		</div>
+	<header class="top-bar">
+		<TabBar />
+		<ThemeToggle />
 	</header>
-
-	<TabBar />
 
 	<main class="app-main" class:panel-collapsed={!$wordPanelOpen}>
 		<div class="editor-section">
@@ -96,6 +94,14 @@
 	</main>
 
 	<AutoSaveStatus />
+
+	{#if $saveIssue === 'conflict'}
+		<ModalDialog
+			title="This window is out of date"
+			message="Another window saved changes after this window loaded. Choose which version to keep. The other version is lost."
+			actions={conflictActions}
+		/>
+	{/if}
 </div>
 
 <style>
@@ -164,28 +170,14 @@
 		--danger-bg: #5d1a1a;
 	}
 
-	.app-header {
+	.top-bar {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		padding: 1rem 2rem;
-		background: var(--bg-primary);
+		gap: 0.5rem;
+		min-height: 40px;
+		padding: 0 1rem;
+		background: var(--bg-secondary);
 		border-bottom: 1px solid var(--border);
-		box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-	}
-
-	.header-left h1 {
-		margin: 0;
-		font-size: 1.5rem;
-		color: var(--text-primary);
-		font-weight: 600;
-		font-family: var(--font-family);
-	}
-
-	.header-right {
-		display: flex;
-		align-items: center;
-		gap: 1rem;
 	}
 
 	.app-main {
@@ -249,12 +241,8 @@
 	}
 
 	@media (max-width: 768px) {
-		.app-header {
-			padding: 1rem;
-		}
-
-		.header-left h1 {
-			font-size: 1.25rem;
+		.top-bar {
+			padding: 0 0.5rem;
 		}
 
 		.app-main {

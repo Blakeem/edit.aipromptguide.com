@@ -1,4 +1,5 @@
 import { writable, derived, get } from 'svelte/store';
+import type { Readable } from 'svelte/store';
 
 import type { SectionLookup, WordLookup } from './server/wordnet.js';
 import { WORD_SECTION_IDS } from './word-sections.js';
@@ -27,13 +28,30 @@ const createInitialTab = (): Tab => ({
 // localStorage round-trips Date through JSON, so a stored tab carries lastModified as a string.
 type StoredTab = Omit<Tab, 'lastModified'> & { lastModified: string };
 
+const STORAGE_KEY = 'prompt-editor-state';
+// Holds a token that changes on every write, so a window can tell that another window
+// wrote without parsing the entire state.
+const REVISION_KEY = 'prompt-editor-revision';
+const SAVE_DEBOUNCE_MS = 1000;
+const SAVE_MAX_WAIT_MS = 10000;
+
 // Load state from localStorage or use defaults
 const loadStoredState = () => {
 	if (typeof window === 'undefined') return null;
 
 	try {
-		const stored = localStorage.getItem('prompt-editor-state');
+		const stored = localStorage.getItem(STORAGE_KEY);
 		return stored ? JSON.parse(stored) : null;
+	} catch {
+		return null;
+	}
+};
+
+const readStoredRevision = (): string | null => {
+	if (typeof window === 'undefined') return null;
+
+	try {
+		return localStorage.getItem(REVISION_KEY);
 	} catch {
 		return null;
 	}
@@ -41,30 +59,54 @@ const loadStoredState = () => {
 
 const storedState = loadStoredState();
 
+// The revision this window's state is based on. A stored revision that differs means
+// another window wrote after this window loaded or last wrote.
+let baseRevision = readStoredRevision();
+
+export type SaveIssue = 'conflict' | 'write-failed';
+
+// null while saving works. 'conflict' holds every write until the user picks a version.
+export const saveIssue = writable<SaveIssue | null>(null);
+
 // Theme store
 export const isDarkMode = writable<boolean>(storedState?.isDarkMode ?? false);
 
-// Debounced auto-save function
-let saveTimeout: NodeJS.Timeout;
-const debouncedSave = () => {
-	if (typeof window !== 'undefined') {
-		clearTimeout(saveTimeout);
-		saveTimeout = setTimeout(() => saveState(), 1000); // 1 second debounce
-	}
+// A store change is what a write over another window's save would cost that window, so
+// only it raises a conflict. A view change alone never overwrites another window's save.
+let hasUnsavedChanges = false;
+let hasUnsavedView = false;
+let saveTimeout: ReturnType<typeof setTimeout> | undefined;
+let saveDeadline: number | null = null;
+
+// One write lands after the changes stop, instead of one write per keystroke. The deadline
+// caps what a crash can lose while the changes never pause.
+const scheduleSave = () => {
+	const now = Date.now();
+
+	if (typeof window === 'undefined') return;
+
+	hasUnsavedChanges = true;
+	saveDeadline ??= now + SAVE_MAX_WAIT_MS;
+	clearTimeout(saveTimeout);
+	saveTimeout = setTimeout(saveState, Math.min(SAVE_DEBOUNCE_MS, saveDeadline - now));
 };
 
-// Auto-save on theme changes
-isDarkMode.subscribe(() => {
-	debouncedSave();
-});
+// subscribe() calls back once with the loaded value, which is not a change to save.
+const saveOnChange = (store: Readable<unknown>) => {
+	let isLoadedValue = true;
+
+	store.subscribe(() => {
+		if (isLoadedValue) isLoadedValue = false;
+		else scheduleSave();
+	});
+};
+
+saveOnChange(isDarkMode);
 
 // Word sidebar open or collapsed state (persisted), open by default
 export const wordPanelOpen = writable<boolean>(storedState?.wordPanelOpen ?? true);
 
-// Auto-save on word panel toggle
-wordPanelOpen.subscribe(() => {
-	debouncedSave();
-});
+saveOnChange(wordPanelOpen);
 
 const DEFAULT_OPEN_WORD_SECTIONS: WordSectionId[] = ['dictionary', 'synonyms'];
 
@@ -85,9 +127,7 @@ const loadOpenWordSections = (): WordSectionId[] => {
 // Sidebar panels that are shown, in display order (persisted)
 export const openWordSections = writable<WordSectionId[]>(loadOpenWordSections());
 
-openWordSections.subscribe(() => {
-	debouncedSave();
-});
+saveOnChange(openWordSections);
 
 // A shown panel is appended below the others. Closing the last one collapses the sidebar,
 // as the sidebar holds nothing else.
@@ -139,9 +179,7 @@ const loadWordSectionHeights = (): WordSectionHeights => {
 // content, up to a share of the sidebar.
 export const wordSectionHeights = writable<WordSectionHeights>(loadWordSectionHeights());
 
-wordSectionHeights.subscribe(() => {
-	debouncedSave();
-});
+saveOnChange(wordSectionHeights);
 
 // null returns the panel to sizing by its content.
 export const setWordSectionHeight = (sectionId: WordSectionId, height: number | null) => {
@@ -157,9 +195,7 @@ export const setWordSectionHeight = (sectionId: WordSectionId, height: number | 
 // Whether the chip row that shows and hides panels is expanded (persisted)
 export const sectionPickerOpen = writable<boolean>(storedState?.sectionPickerOpen === true);
 
-sectionPickerOpen.subscribe(() => {
-	debouncedSave();
-});
+saveOnChange(sectionPickerOpen);
 
 // A sidebar reopened after its last panel closed would show an empty stack.
 export const expandWordPanel = () => {
@@ -187,10 +223,7 @@ const loadStoredTabs = (): Tab[] => {
 // Tabs store
 export const tabs = writable<Tab[]>(loadStoredTabs());
 
-// Auto-save on tab changes (after tabs is declared)
-tabs.subscribe(() => {
-	debouncedSave();
-});
+saveOnChange(tabs);
 
 // Active tab store
 export const activeTabId = writable<string>(storedState?.activeTabId ?? '');
@@ -206,6 +239,84 @@ const unsubTabsInit = tabs.subscribe(($tabs) => {
 	}
 });
 unsubTabsInit();
+
+// Subscribed after the reconcile above, which repeats on every load and needs no write.
+saveOnChange(activeTabId);
+
+// Where the editor last showed a tab: its selection and its scroll position. The scroll is
+// the share of the text's height above the editor's top edge, from 0 to 1. A pixel offset
+// would point at other text once the editor's width, and so its line wrapping, changes.
+export interface TabViewState {
+	selectionStart: number;
+	selectionEnd: number;
+	scrollFraction: number;
+}
+
+const DEFAULT_TAB_VIEW_STATE: TabViewState = {
+	selectionStart: 0,
+	selectionEnd: 0,
+	scrollFraction: 0
+};
+
+const isOffset = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+// Only complete views of loaded tabs survive, since localStorage is user-writable.
+const loadTabViewStates = (loadedTabs: Tab[]): Map<string, TabViewState> => {
+	const stored: unknown = storedState?.tabViewStates;
+	const viewStates = new Map<string, TabViewState>();
+
+	if (typeof stored !== 'object' || stored === null) return viewStates;
+
+	for (const tab of loadedTabs) {
+		const view = (stored as Record<string, Record<string, unknown> | null | undefined>)[tab.id];
+		const selectionStart = view?.selectionStart;
+		const selectionEnd = view?.selectionEnd;
+		const scrollFraction = view?.scrollFraction;
+
+		if (
+			isOffset(selectionStart) &&
+			isOffset(selectionEnd) &&
+			isOffset(scrollFraction) &&
+			scrollFraction <= 1
+		) {
+			viewStates.set(tab.id, { selectionStart, selectionEnd, scrollFraction });
+		}
+	}
+	return viewStates;
+};
+
+// A plain Map, not a store, since nothing renders from it.
+const tabViewStates = loadTabViewStates(get(tabs));
+
+// A tab with no recorded view opens at its start. That covers new tabs and tabs saved
+// before views were recorded.
+export const getTabViewState = (tabId: string): TabViewState =>
+	tabViewStates.get(tabId) ?? DEFAULT_TAB_VIEW_STATE;
+
+// A moved caret or scroll starts no save timer. It marks the state unsaved, so the next
+// scheduled save or the flush on page exit writes it.
+export const setTabViewState = (tabId: string, view: TabViewState) => {
+	const previous = getTabViewState(tabId);
+	const isKnownTab = get(tabs).some((tab) => tab.id === tabId);
+	const isUnchanged =
+		previous.selectionStart === view.selectionStart &&
+		previous.selectionEnd === view.selectionEnd &&
+		previous.scrollFraction === view.scrollFraction;
+
+	if (!isKnownTab || isUnchanged) return;
+
+	tabViewStates.set(tabId, view);
+	hasUnsavedView = true;
+};
+
+// The showing tab's caret and scroll live only in the editor's DOM, so the editor registers
+// a function that records them before each write.
+let recordLiveView: (() => void) | null = null;
+
+export const setLiveViewRecorder = (recorder: (() => void) | null) => {
+	recordLiveView = recorder;
+};
 
 // Derived store for the active tab
 export const activeTab = derived(
@@ -282,47 +393,74 @@ export const replaceEditorWord = (replacement: string): boolean => {
 	return true;
 };
 
-// Save state to localStorage
-export const saveState = () => {
-	if (typeof window === 'undefined') return;
+const otherWindowSaved = () => readStoredRevision() !== baseRevision;
 
-	let currentTabs: Tab[] = [];
-	let currentActiveTabId = '';
-	let currentIsDarkMode = false;
-	let currentWordPanelOpen = true;
-	let currentOpenWordSections: WordSectionId[] = [];
-	let currentWordSectionHeights: WordSectionHeights = {};
-	let currentSectionPickerOpen = false;
-
-	tabs.subscribe((value) => (currentTabs = value))();
-	activeTabId.subscribe((value) => (currentActiveTabId = value))();
-	isDarkMode.subscribe((value) => (currentIsDarkMode = value))();
-	wordPanelOpen.subscribe((value) => (currentWordPanelOpen = value))();
-	openWordSections.subscribe((value) => (currentOpenWordSections = value))();
-	wordSectionHeights.subscribe((value) => (currentWordSectionHeights = value))();
-	sectionPickerOpen.subscribe((value) => (currentSectionPickerOpen = value))();
-
+const writeState = () => {
+	const revision = crypto.randomUUID();
 	const state = {
-		tabs: currentTabs,
-		activeTabId: currentActiveTabId,
-		isDarkMode: currentIsDarkMode,
-		wordPanelOpen: currentWordPanelOpen,
-		openWordSections: currentOpenWordSections,
-		wordSectionHeights: currentWordSectionHeights,
-		sectionPickerOpen: currentSectionPickerOpen,
+		tabs: get(tabs),
+		activeTabId: get(activeTabId),
+		isDarkMode: get(isDarkMode),
+		wordPanelOpen: get(wordPanelOpen),
+		openWordSections: get(openWordSections),
+		wordSectionHeights: get(wordSectionHeights),
+		sectionPickerOpen: get(sectionPickerOpen),
+		tabViewStates: Object.fromEntries(tabViewStates),
 		lastSaved: new Date().toISOString()
 	};
 
 	try {
-		localStorage.setItem('prompt-editor-state', JSON.stringify(state));
-
-		// Trigger save indicator
-		if (typeof window !== 'undefined') {
-			window.dispatchEvent(new CustomEvent('autosave'));
-		}
+		// The state goes first. A revision without its state would make this window read
+		// its own failed write as another window's save.
+		localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+		localStorage.setItem(REVISION_KEY, revision);
+		baseRevision = revision;
+		hasUnsavedChanges = false;
+		hasUnsavedView = false;
+		saveIssue.set(null);
+		window.dispatchEvent(new CustomEvent('autosave'));
 	} catch (error) {
+		// The unsaved flags stay set, so the next change or page exit signal retries.
 		console.warn('Failed to save state to localStorage:', error);
+		saveIssue.set('write-failed');
 	}
+};
+
+// Writes only when something changed since the last write, so every page exit signal can
+// call it. It never writes over another window's save.
+export const saveState = () => {
+	if (typeof window === 'undefined') return;
+
+	clearTimeout(saveTimeout);
+	saveDeadline = null;
+	recordLiveView?.();
+
+	if (!hasUnsavedChanges && !hasUnsavedView) return;
+
+	if (otherWindowSaved()) {
+		if (hasUnsavedChanges) saveIssue.set('conflict');
+		return;
+	}
+
+	writeState();
+};
+
+// The user chose this window's state over the other window's save. Taking the stored
+// revision as the base keeps a failed write from raising the same conflict again.
+export const overwriteOtherWindowSave = () => {
+	baseRevision = readStoredRevision();
+	writeState();
+};
+
+// Run when this window regains focus. True means another window saved and this window
+// holds no change a reload would lose, so the caller reloads the page to take that save.
+// A window with unsaved changes gets the conflict raised instead.
+export const checkOtherWindowSave = (): boolean => {
+	if (typeof window === 'undefined' || !otherWindowSaved()) return false;
+	if (!hasUnsavedChanges) return true;
+
+	saveIssue.set('conflict');
+	return false;
 };
 
 // Tab management functions
@@ -357,6 +495,7 @@ export const closeTab = (tabId: string) => {
 
 		return filtered;
 	});
+	tabViewStates.delete(tabId);
 };
 
 // toIndex is the tab's index in the reordered array, after its removal from fromIndex.
@@ -400,6 +539,4 @@ export const updateTabContent = (tabId: string, content: string) => {
 				: tab
 		)
 	);
-	// Content changes trigger debounced save
-	debouncedSave();
 };

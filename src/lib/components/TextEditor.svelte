@@ -1,6 +1,15 @@
 <script lang="ts">
-	import { tick } from 'svelte';
-	import { activeTab, editorWordRange, updateTabContent, wordPanelOpen } from '../stores.js';
+	import { onMount, tick } from 'svelte';
+	import {
+		activeTab,
+		editorWordRange,
+		getTabViewState,
+		setLiveViewRecorder,
+		setTabViewState,
+		updateTabContent,
+		wordPanelOpen
+	} from '../stores.js';
+	import type { EditorWordRange } from '../stores.js';
 	import { selectWord } from '../word-lookup.js';
 
 	let textareaElement: HTMLTextAreaElement;
@@ -97,9 +106,26 @@
 		updateTabContent($activeTab.id, textarea.value);
 	}
 
-	// Put the caret after the last character of the tab that is now showing.
-	async function placeCursorAtEnd() {
-		let end = 0;
+	// Reads the caret and scroll of the tab the textarea is showing out of the DOM.
+	function recordView() {
+		// A textarea that is not laid out reports a scrollHeight of 0 and has no view to record.
+		if (!textareaElement || lastPlacedTabId === null || textareaElement.scrollHeight === 0) return;
+
+		setTabViewState(lastPlacedTabId, {
+			selectionStart: textareaElement.selectionStart,
+			selectionEnd: textareaElement.selectionEnd,
+			scrollFraction: textareaElement.scrollTop / textareaElement.scrollHeight
+		});
+	}
+
+	onMount(() => {
+		setLiveViewRecorder(recordView);
+		return () => setLiveViewRecorder(null);
+	});
+
+	// Put the caret and scroll back where the tab that is now showing last had them.
+	async function restoreView(tabId: string) {
+		const view = getTabViewState(tabId);
 
 		// The textarea is bound one-way to $activeTab.content, so the swapped-in
 		// text only exists in the DOM after the pending update flushes.
@@ -107,15 +133,39 @@
 
 		if (!textareaElement) return;
 
-		end = textareaElement.value.length;
-
-		textareaElement.setSelectionRange(end, end);
-		textareaElement.focus();
-		// scrollTop/scrollHeight are DOM properties of a bind:this node, not reactive state,
-		// so writing one here cannot re-run this block.
+		textareaElement.setSelectionRange(view.selectionStart, view.selectionEnd);
+		textareaElement.focus({ preventScroll: true });
+		// scrollTop is a DOM property of a bind:this node, not reactive state, so writing it
+		// here cannot re-run this block. It is written last because focus can scroll to the caret.
 		// eslint-disable-next-line svelte/infinite-reactive-loop
-		textareaElement.scrollTop = textareaElement.scrollHeight;
+		textareaElement.scrollTop = view.scrollFraction * textareaElement.scrollHeight;
 	}
+
+	// A replacement from the sidebar rewrites the text in the store. Assigning that text to
+	// the textarea moves the caret to the end of the text, so the caret is put after the
+	// replacement instead.
+	async function keepCaretOnReplacement(range: EditorWordRange | null) {
+		// Input collection: this runs from a `$:` statement, so before the DOM update. Only
+		// a replacement leaves a range set while the textarea still holds the old text.
+		const isReplacement =
+			range !== null &&
+			textareaElement !== undefined &&
+			range.tabId === lastPlacedTabId &&
+			$activeTab.content !== textareaElement.value;
+		let scrollTop = 0;
+
+		if (!range || !isReplacement) return;
+
+		// Processing
+		scrollTop = textareaElement.scrollTop;
+		await tick();
+
+		// Output construction
+		textareaElement.setSelectionRange(range.end, range.end);
+		textareaElement.scrollTop = scrollTop;
+	}
+
+	$: keepCaretOnReplacement($editorWordRange);
 
 	// Keyed on tab identity, not on content: TextEditor is a single non-keyed
 	// instance, so switching tabs replaces the value in place instead of
@@ -123,11 +173,14 @@
 	// lastPlacedTabId is claimed synchronously so a content update landing
 	// before tick() resolves cannot schedule a second placement.
 	$: if ($activeTab && textareaElement && $activeTab.id !== lastPlacedTabId) {
+		// A `$:` statement runs before the DOM update, so the textarea still holds the
+		// outgoing tab's text, caret, and scroll here.
+		recordView();
 		lastPlacedTabId = $activeTab.id;
 		// The id claim above is the loop guard the rule cannot see: a re-run for the same
 		// tab fails the condition, so this call reaches a fixed point after one placement.
 		// eslint-disable-next-line svelte/infinite-reactive-loop
-		placeCursorAtEnd();
+		restoreView($activeTab.id);
 	}
 </script>
 

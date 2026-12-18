@@ -14,8 +14,8 @@
 >
 	{#if $isDarkMode}
 		<svg
-			width="20"
-			height="20"
+			width="16"
+			height="16"
 			viewBox="0 0 24 24"
 			fill="none"
 			stroke="currentColor"
@@ -28,8 +28,8 @@
 		</svg>
 	{:else}
 		<svg
-			width="20"
-			height="20"
+			width="16"
+			height="16"
 			viewBox="0 0 24 24"
 			fill="none"
 			stroke="currentColor"
@@ -45,12 +45,13 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		width: 40px;
-		height: 40px;
+		flex-shrink: 0;
+		width: 32px;
+		height: 32px;
 		border: 1px solid var(--border);
 		background: var(--bg-primary);
-		color: var(--text-primary);
-		border-radius: 8px;
+		color: var(--text-secondary);
+		border-radius: 6px;
 		cursor: pointer;
 		transition: all 0.2s ease;
 	}
